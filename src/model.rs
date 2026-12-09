@@ -655,11 +655,77 @@ pub fn inbox_peek(dir: &Path) -> Vec<InboxEntry> {
     std::fs::read_to_string(dir.join("inbox.jsonl")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
+// ---------------------------------------------------------------- notes
+
+/// One pen stroke: a colour from the note palette, a width, and points
+/// `[x, y, pressure]` in pixels from the drawing area's top left.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Ink {
+    pub color: u8,
+    pub width: f32,
+    pub points: Vec<[f32; 3]>,
+}
+
+fn sketch_height() -> f32 {
+    360.0
+}
+
+/// A free-form note (meeting notes): typed text plus handwriting.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Note {
+    pub id: Id,
+    pub title: String,
+    pub created: NaiveDateTime,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub ink: Vec<Ink>,
+    #[serde(default = "sketch_height")]
+    pub height: f32,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Notes {
+    pub next_id: Id,
+    /// Newest first.
+    pub notes: Vec<Note>,
+}
+
+impl Default for Notes {
+    fn default() -> Self {
+        Notes { next_id: 1, notes: Vec::new() }
+    }
+}
+
+impl Notes {
+    pub fn add(&mut self, title: &str, created: NaiveDateTime) -> Id {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.notes.insert(0, Note { id, title: title.into(), created, text: String::new(), ink: Vec::new(), height: sketch_height() });
+        id
+    }
+
+    pub fn get(&self, id: Id) -> Option<&Note> {
+        self.notes.iter().find(|n| n.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: Id) -> Option<&mut Note> {
+        self.notes.iter_mut().find(|n| n.id == id)
+    }
+
+    /// Notes whose title or text holds every word of the search, accents ignored.
+    pub fn find(&self, query: &str) -> Vec<&Note> {
+        let q = fold(query);
+        self.notes.iter().filter(|n| q.split_whitespace().all(|w| fold(&n.title).contains(w) || fold(&n.text).contains(w))).collect()
+    }
+}
+
 /// Everything Oxitask keeps, and where.
 pub struct Store {
     pub dir: PathBuf,
     pub boards: Boards,
     pub log: Log,
+    pub notes: Notes,
     pub settings: Settings,
 }
 
@@ -670,6 +736,7 @@ impl Store {
             dir: dir.to_path_buf(),
             boards: load_json(&dir.join("boards.json"), &mut w),
             log: load_json(&dir.join("log.json"), &mut w),
+            notes: load_json(&dir.join("notes.json"), &mut w),
             settings: load_json(&dir.join("settings.json"), &mut w),
         };
         (s, w)
@@ -681,6 +748,10 @@ impl Store {
 
     pub fn save_log(&self) -> io::Result<()> {
         save_json(&self.dir.join("log.json"), &self.log)
+    }
+
+    pub fn save_notes(&self) -> io::Result<()> {
+        save_json(&self.dir.join("notes.json"), &self.notes)
     }
 
     pub fn save_settings(&self) -> io::Result<()> {
@@ -729,6 +800,28 @@ pub mod tests {
         std::fs::remove_dir_all(&d).ok();
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn notes_keep_text_and_ink_after_restart() {
+        let dir = temp_dir("notes");
+        let mut s = Store::load(&dir).0;
+        let t = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap().and_hms_opt(14, 30, 0).unwrap();
+        let a = s.notes.add("Heti egyeztetés", t);
+        let b = s.notes.add("Ügyfél hívás", t);
+        let n = s.notes.get_mut(a).unwrap();
+        n.text = "Árvíztűrő tükörfúrógép\n- döntés: péntek".into();
+        n.ink.push(Ink { color: 2, width: 3.0, points: vec![[1.0, 2.0, 0.5], [10.0, 20.0, 1.0]] });
+        s.save_notes().unwrap();
+        let back = Store::load(&dir).0;
+        assert_eq!(back.notes, s.notes);
+        assert_eq!(back.notes.notes[0].id, b, "newest first");
+        assert_eq!(back.notes.find("arvizturo").iter().map(|n| n.id).collect::<Vec<_>>(), vec![a]);
+        assert_eq!(back.notes.find("UGYFEL").len(), 1);
+        // A notes file from before drawings existed still loads.
+        std::fs::write(dir.join("notes.json"), r#"{"next_id":2,"notes":[{"id":1,"title":"x","created":"2026-12-07T10:00:00"}]}"#).unwrap();
+        let (old, w) = Store::load(&dir);
+        assert!(w.is_empty() && old.notes.notes[0].ink.is_empty());
     }
 
     fn lines(spec: &[(u8, &str)]) -> Vec<Line> {

@@ -16,6 +16,7 @@ pub enum View {
     Board,
     Today,
     Week,
+    Notes,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -33,6 +34,13 @@ pub struct ReportState {
 struct Snap {
     boards: Boards,
     log: Log,
+    notes: model::Notes,
+}
+
+impl Snap {
+    fn of(s: &Store) -> Snap {
+        Snap { boards: s.boards.clone(), log: s.log.clone(), notes: s.notes.clone() }
+    }
 }
 
 /// What the self-test run does and saw.
@@ -79,9 +87,11 @@ pub struct App {
     pub focus_loose: bool,
     pub focus_quick: bool,
     pub checklist_text: String,
+    pub notes_ui: crate::notes::NoteState,
     toast: Option<(String, Instant, bool)>,
     dirty_boards: bool,
     dirty_log: bool,
+    dirty_notes: bool,
     dirty_settings: bool,
     structural: bool,
     undo: Vec<Snap>,
@@ -100,6 +110,7 @@ pub enum Confirm {
     DeleteCard(Id),
     DeleteList(Id),
     DeleteBoard(Id),
+    DeleteNote(Id),
 }
 
 impl App {
@@ -124,7 +135,7 @@ impl App {
         });
         let board = store.settings.board.filter(|b| store.boards.board(*b).is_some()).unwrap_or_else(|| store.boards.boards[0].id);
         let today = model::today(&store.settings);
-        let last = Snap { boards: store.boards.clone(), log: store.log.clone() };
+        let last = Snap::of(&store);
         let mut app = App {
             store,
             pal,
@@ -158,9 +169,11 @@ impl App {
             focus_loose: false,
             focus_quick: false,
             checklist_text: String::new(),
+            notes_ui: Default::default(),
             toast: None,
             dirty_boards: false,
             dirty_log: false,
+            dirty_notes: false,
             dirty_settings: false,
             structural: false,
             undo: Vec::new(),
@@ -183,6 +196,7 @@ impl App {
                 match std::env::var("OXITASK_SHOT_VIEW").unwrap_or_default().as_str() {
                     "today" => app.view = View::Today,
                     "week" => app.view = View::Week,
+                    "notes" => app.view = View::Notes,
                     "report" => app.open_report(app.today()),
                     "card" => app.open_card = app.store.boards.find_cards("Sötét téma").first().map(|c| c.0),
                     _ => {}
@@ -210,6 +224,11 @@ impl App {
 
     pub fn log_changed(&mut self, structural: bool) {
         self.dirty_log = true;
+        self.structural |= structural;
+    }
+
+    pub fn notes_changed(&mut self, structural: bool) {
+        self.dirty_notes = true;
         self.structural |= structural;
     }
 
@@ -266,12 +285,14 @@ impl App {
             self.say(if redo { "Nothing to redo" } else { "Nothing to undo" }, false);
             return;
         };
-        to.push(Snap { boards: self.store.boards.clone(), log: self.store.log.clone() });
+        to.push(Snap::of(&self.store));
         self.store.boards = s.boards.clone();
         self.store.log = s.log.clone();
+        self.store.notes = s.notes.clone();
         self.last = s;
         self.dirty_boards = true;
         self.dirty_log = true;
+        self.dirty_notes = true;
         if self.open_card.is_some_and(|c| self.store.boards.card(c).is_none()) {
             self.open_card = None;
         }
@@ -285,10 +306,10 @@ impl App {
 
     /// Saves what changed. Typing within a second counts as one undo step.
     fn save(&mut self, restoring: bool) {
-        if !(self.dirty_boards || self.dirty_log || self.dirty_settings) {
+        if !(self.dirty_boards || self.dirty_log || self.dirty_notes || self.dirty_settings) {
             return;
         }
-        if !restoring && (self.dirty_boards || self.dirty_log) {
+        if !restoring && (self.dirty_boards || self.dirty_log || self.dirty_notes) {
             if self.structural || self.last_push.elapsed() > Duration::from_secs(1) {
                 self.undo.push(self.last.clone());
                 if self.undo.len() > 200 {
@@ -297,7 +318,7 @@ impl App {
                 self.redo.clear();
             }
             self.last_push = Instant::now();
-            self.last = Snap { boards: self.store.boards.clone(), log: self.store.log.clone() };
+            self.last = Snap::of(&self.store);
         }
         self.structural = false;
         let mut err = None;
@@ -311,6 +332,12 @@ impl App {
             self.store.log.tidy();
             match self.store.save_log() {
                 Ok(()) => self.dirty_log = false,
+                Err(e) => err = Some(e),
+            }
+        }
+        if self.dirty_notes {
+            match self.store.save_notes() {
+                Ok(()) => self.dirty_notes = false,
                 Err(e) => err = Some(e),
             }
         }
@@ -349,7 +376,7 @@ impl App {
             self.undo(false);
         }
         if cmd(Key::F) || (!modal && plain(Key::Slash)) {
-            self.view = if self.view == View::Week { View::Board } else { self.view };
+            self.view = if matches!(self.view, View::Week | View::Notes) { View::Board } else { self.view };
             self.focus_search = true;
         }
         if cmd(Key::Num1) {
@@ -360,6 +387,14 @@ impl App {
         }
         if cmd(Key::Num3) {
             self.view = View::Week;
+        }
+        if cmd(Key::Num4) {
+            self.view = View::Notes;
+        }
+        if cmd(Key::M) {
+            self.open_card = None;
+            self.view = View::Notes;
+            crate::notes::new_note(self);
         }
         if cmd(Key::R) {
             let d = if self.view == View::Today { self.day } else { self.today() };
@@ -491,7 +526,7 @@ impl App {
                 }
             });
             ui.add_space(4.0);
-            for (v, label, tip) in [(View::Board, "Board", "Ctrl+1"), (View::Today, "Messages", "Ctrl+2"), (View::Week, "Week", "Ctrl+3")] {
+            for (v, label, tip) in [(View::Board, "Board", "Ctrl+1"), (View::Today, "Messages", "Ctrl+2"), (View::Week, "Week", "Ctrl+3"), (View::Notes, "Notes", "Ctrl+4")] {
                 let on = self.view == v;
                 let b = egui::Button::new(RichText::new(label).color(if on { pal.on_accent } else { pal.text })).fill(if on { pal.mauve } else { pal.surface0 });
                 if ui.add(b).on_hover_text(tip).clicked() {
@@ -626,7 +661,8 @@ impl App {
             ui.set_width(560.0);
             ui.heading("Keyboard shortcuts");
             let rows = [
-                ("Ctrl+1 / 2 / 3", "Board, Today, Week"),
+                ("Ctrl+1 / 2 / 3 / 4", "Board, Messages, Week, Notes"),
+                ("Ctrl+M", "New meeting note"),
                 ("Ctrl+R", "End-of-day report (built and copied)"),
                 ("Ctrl+L", "New topic in today's message"),
                 ("Ctrl+F or /", "Search"),
@@ -710,6 +746,11 @@ impl App {
             Confirm::DeleteBoard(id) => {
                 b.boards.retain(|x| x.id != id);
                 self.board = b.boards[0].id;
+            }
+            Confirm::DeleteNote(id) => {
+                self.store.notes.notes.retain(|n| n.id != id);
+                self.notes_changed(true);
+                return;
             }
         }
         self.boards_changed(true);
@@ -869,7 +910,29 @@ impl App {
                 let ok = at.len() == 1 && lines[at[0]].0 == 1 && lines.get(at[0] + 1).is_some_and(|n| n.1 == "Jóváhagyta") && lines[..at[0]].iter().rev().find(|l| l.0 == 0).is_some_and(|t| t.1 == "Kiadás az új módszerrel");
                 t.steps.push(("drag-line".into(), ok, format!("dragged \"Commit\" by its dots from under Sötét téma to under Kiadás az új módszerrel, before Jóváhagyta; after reloading it is line {} at level {}", at.first().map(|i| i + 1).unwrap_or(0), at.first().map(|i| lines[*i].0).unwrap_or(0))));
             }
+            // A stroke drawn on a meeting note with the pointer, as a pen would.
+            136 => self.view = View::Notes,
             140 => {
+                let Some(r) = self.notes_ui.canvas else { return };
+                t.from = Some(r.left_top() + vec2(60.0, 200.0));
+                t.to = Some(r.left_top() + vec2(300.0, 260.0));
+                raw.events.push(egui::Event::PointerMoved(t.from.unwrap()));
+            }
+            141 => raw.events.push(press(t.from.unwrap(), true)),
+            142..=155 => {
+                let k = (f - 141) as f32 / 14.0;
+                raw.events.push(egui::Event::PointerMoved(t.from.unwrap() + (t.to.unwrap() - t.from.unwrap()) * k));
+            }
+            156 => raw.events.push(press(t.to.unwrap(), false)),
+            162 => {
+                let (back, _) = Store::load(&self.store.dir);
+                let n = back.notes.notes.first();
+                let ink = n.map(|n| n.ink.len()).unwrap_or(0);
+                let pts = n.and_then(|n| n.ink.last()).map(|s| s.points.len()).unwrap_or(0);
+                let ok = ink == 3 && pts >= 8;
+                t.steps.push(("draw".into(), ok, format!("in Notes drew a line on the meeting note's drawing area; after reloading the note has {ink} strokes (2 before) and the new one has {pts} points")));
+            }
+            170 => {
                 let json = serde_json::json!({
                     "version": 1,
                     "steps": t.steps.iter().map(|(s, p, d)| serde_json::json!({"step": s, "passed": p, "detail": d})).collect::<Vec<_>>(),
@@ -899,7 +962,7 @@ impl eframe::App for App {
             // Lines logged from the command line.
             self.save(false);
             if let Ok(true) = self.store.take_inbox() {
-                self.last = Snap { boards: self.store.boards.clone(), log: self.store.log.clone() };
+                self.last = Snap::of(&self.store);
                 self.say("New log lines came in", true);
             }
             let t = self.today();
@@ -909,7 +972,7 @@ impl eframe::App for App {
         }
         self.keys(ctx);
         ctx.request_repaint_after(Duration::from_secs(1));
-        if self.test.as_ref().is_some_and(|t| t.frame >= 140) {
+        if self.test.as_ref().is_some_and(|t| t.frame >= 170) {
             self.finish(ctx);
         }
         if self.test.is_some() {
@@ -929,6 +992,7 @@ impl eframe::App for App {
             View::Board => crate::board::board(self, ui),
             View::Today => daylog::today_view(self, ui),
             View::Week => daylog::week_view(self, ui),
+            View::Notes => crate::notes::notes_view(self, ui),
         });
         crate::board::card_modal(self, &ctx);
         daylog::report_modal(self, &ctx);
@@ -1005,6 +1069,12 @@ fn demo_store(dir: &std::path::Path) {
     ] {
         put(l, day, None, depth, text);
     }
+    let at = today.and_hms_opt(10, 0, 0).unwrap();
+    let n = s.notes.add("Heti egyeztetés", at);
+    let n = s.notes.get_mut(n).unwrap();
+    n.text = "Jelen: Anna, Zoli, Gábor\n\n- Sötét téma: péntekre kész\n- Kiadás: Zoli nézi át\n- Kérdés: kell-e új szerver?".into();
+    n.ink = crate::notes::demo_ink();
+    s.save_notes().ok();
     s.save_boards().ok();
     s.save_log().ok();
     s.save_settings().ok();

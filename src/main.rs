@@ -5,6 +5,7 @@ mod app;
 mod board;
 mod daylog;
 mod model;
+mod notes;
 mod report;
 mod theme;
 
