@@ -6,6 +6,9 @@ mod board;
 mod daylog;
 mod model;
 mod notes;
+mod phone;
+mod qr;
+mod sync;
 mod report;
 mod theme;
 

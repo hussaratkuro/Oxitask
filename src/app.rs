@@ -89,6 +89,9 @@ pub struct App {
     pub checklist_text: String,
     pub notes_ui: crate::notes::NoteState,
     toast: Option<(String, Instant, bool)>,
+    /// The phone app: what it did, as it comes in; the pairing code while shown.
+    phone: Option<std::sync::mpsc::Receiver<crate::phone::Heard>>,
+    pair_qr: Option<egui::TextureHandle>,
     dirty_boards: bool,
     dirty_log: bool,
     dirty_notes: bool,
@@ -171,6 +174,8 @@ impl App {
             checklist_text: String::new(),
             notes_ui: Default::default(),
             toast: None,
+            phone: (!demo).then(|| crate::phone::start(ctx, &dir)),
+            pair_qr: None,
             dirty_boards: false,
             dirty_log: false,
             dirty_notes: false,
@@ -586,6 +591,72 @@ impl App {
         });
     }
 
+    /// What was done on the phone since.
+    fn take_phone(&mut self) {
+        use crate::phone::Heard;
+        let heard: Vec<Heard> = self.phone.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        for h in heard {
+            match h {
+                Heard::Trouble(e) => self.say(e, false),
+                Heard::Ops(ops) => {
+                    let mut taken = crate::phone::Taken::load(&self.store.dir);
+                    let before = taken.applied;
+                    let (b, l, n) = crate::phone::apply(&mut self.store, &mut taken, &ops);
+                    if taken.applied == before {
+                        continue;
+                    }
+                    (self.dirty_boards, self.dirty_log, self.dirty_notes) = (self.dirty_boards | b, self.dirty_log | l, self.dirty_notes | n);
+                    self.save(true);
+                    self.last = Snap::of(&self.store);
+                    if let Err(e) = taken.save(&self.store.dir) {
+                        self.say(format!("Couldn't save: {e}"), false);
+                    } else if b || l || n {
+                        self.say("Took in the changes from the phone", true);
+                    }
+                }
+            }
+        }
+    }
+
+    fn phone_settings(&mut self, ui: &mut egui::Ui) {
+        let pal = self.pal;
+        let note = |ui: &mut egui::Ui, t: &str| ui.label(RichText::new(t).size(12.0).color(pal.subtext0));
+        ui.label(RichText::new("Phone").strong());
+        let Some(p) = crate::phone::pairing() else {
+            self.pair_qr = None;
+            note(ui, "Boards, the day log and notes in the Oxitask app on your phone; what's done there comes back here while this window is open.");
+            if crate::sync::relay().is_none() {
+                note(ui, "The sync relay isn't set up on this PC yet: run Oxisync's setup.sh once.");
+            } else if ui.button("Pair a phone").clicked() {
+                if let Err(e) = crate::phone::pair() {
+                    self.say(e, false);
+                }
+            }
+            return;
+        };
+        note(ui, "Scan the code in the Oxitask app on the phone. Whoever has the code can read and change your boards, so keep it to yourself.");
+        ui.horizontal(|ui| {
+            if ui.button(if self.pair_qr.is_some() { "Hide the code" } else { "Show the pairing code" }).clicked() {
+                self.pair_qr = match self.pair_qr.take() {
+                    Some(_) => None,
+                    None => crate::qr::render(&p.uri("oxitask"), 1).and_then(|(_, total)| crate::qr::render(&p.uri("oxitask"), crate::qr::module_px(total, 280.0, ui.ctx().pixels_per_point()))).map(|(img, _)| {
+                        ui.ctx().load_texture("pairing", egui::ColorImage::from_gray([img.width() as usize, img.height() as usize], img.as_raw()), egui::TextureOptions::NEAREST)
+                    }),
+                };
+            }
+            if ui.button(RichText::new("Unpair").color(pal.red)).on_hover_text("The relay forgets your boards, and the phone stops following").clicked() {
+                self.pair_qr = None;
+                match crate::phone::unpair() {
+                    Ok(()) => self.say("The phone no longer follows", true),
+                    Err(e) => self.say(format!("Unpaired here, but the relay's copy stays: {e}"), false),
+                }
+            }
+        });
+        if let Some(t) = &self.pair_qr {
+            ui.vertical_centered(|ui| ui.add(egui::Image::new(t).fit_to_exact_size(t.size_vec2() / ui.ctx().pixels_per_point())));
+        }
+    }
+
     fn settings(&mut self, ctx: &egui::Context) {
         if !self.settings_open {
             return;
@@ -633,6 +704,8 @@ impl App {
                 self.store.settings.snippets.push(String::new());
                 changed = true;
             }
+            ui.add_space(8.0);
+            self.phone_settings(ui);
             ui.add_space(8.0);
             ui.label(RichText::new(format!("Your data: {}", self.store.dir.display())).size(12.0).color(pal.subtext0));
             ui.horizontal(|ui| {
@@ -965,6 +1038,7 @@ impl eframe::App for App {
                 self.last = Snap::of(&self.store);
                 self.say("New log lines came in", true);
             }
+            self.take_phone();
             let t = self.today();
             if self.view != View::Today && self.day != t {
                 self.day = t;

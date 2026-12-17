@@ -6,11 +6,15 @@ license = "MIT"
 description = "A to-do board with a day log and an end-of-day report that follows the HyDE wallbash theme"
 
 [dependencies]
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde"] }
 eframe = "0.37.0"
+getrandom = "0.3"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+qrcode = { version = "0.14", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 
 [profile.release]
 lto = "thin"
