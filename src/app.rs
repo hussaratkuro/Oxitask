@@ -118,6 +118,7 @@ pub enum Confirm {
 
 impl App {
     pub fn new(ctx: &egui::Context, mode: Mode) -> Self {
+        crate::sysfont::install(ctx, egui::FontDefinitions::default());
         let demo = !matches!(mode, Mode::Normal);
         let dir = if demo { std::env::temp_dir().join(format!("oxitask-demo-{}", std::process::id())) } else { model::default_dir() };
         if demo {
@@ -542,7 +543,10 @@ impl App {
                 }
             }
             ui.add_space(8.0);
-            let s = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("🔍 Search  (Ctrl+F)").desired_width(170.0));
+            // The search gives way to the buttons after it, whose size depends on the font.
+            let rest_id = egui::Id::unique("bar-rest");
+            let rest: f32 = ui.data(|d| d.get_temp(rest_id)).unwrap_or(300.0);
+            let s = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("🔍 Search  (Ctrl+F)").desired_width((ui.available_width() - rest).clamp(40.0, 170.0)));
             if std::mem::take(&mut self.focus_search) {
                 s.request_focus();
             }
@@ -552,7 +556,7 @@ impl App {
             // Label filter.
             let labels = self.board_ref().labels.clone();
             let title = if self.filter.is_empty() { "Labels ▾".to_string() } else { format!("Labels ({}) ▾", self.filter.len()) };
-            ui.menu_button(title, |ui| {
+            let menu = ui.menu_button(title, |ui| {
                 for l in &labels {
                     let mut on = self.filter.contains(&l.id);
                     ui.horizontal(|ui| {
@@ -583,7 +587,13 @@ impl App {
                     self.show_archive = !self.show_archive;
                 }
                 let rep = egui::Button::new(RichText::new("📋 Report").strong().color(pal.on_accent)).fill(pal.mauve);
-                if ui.add(rep).on_hover_text("Build today's message and copy it (Ctrl+R)").clicked() {
+                let rep = ui.add(rep).on_hover_text("Build today's message and copy it (Ctrl+R)");
+                let used = menu.response.rect.right() - s.rect.right() + ui.max_rect().right() - rep.rect.left() + 20.0;
+                if (used - rest).abs() > 1.0 {
+                    ui.data_mut(|d| d.insert_temp(rest_id, used));
+                    ui.ctx().request_repaint();
+                }
+                if rep.clicked() {
                     let d = if self.view == View::Today { self.day } else { self.today() };
                     self.report_now(&ctx, d);
                 }

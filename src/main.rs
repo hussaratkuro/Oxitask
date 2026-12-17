@@ -10,6 +10,7 @@ mod phone;
 mod qr;
 mod sync;
 mod report;
+mod sysfont;
 mod theme;
 
 use std::path::PathBuf;
